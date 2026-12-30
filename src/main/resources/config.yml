@@ -1,0 +1,6 @@
+combat-seconds: 30
+swap-cooldown-seconds: 10
+apple-cooldown-seconds: 60
+lunge-cooldown-seconds: 10
+# true - кд на свап и яблоко только во время боя; false - всегда
+only-in-combat: true

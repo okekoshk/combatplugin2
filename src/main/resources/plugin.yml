@@ -1,0 +1,4 @@
+name: CombatPlugin
+version: '1.2'
+main: me.combat.CombatPlugin
+api-version: '1.21.11'
