@@ -12,7 +12,6 @@ import org.bukkit.entity.Player;
 import org.bukkit.entity.Projectile;
 import org.bukkit.enchantments.Enchantment;
 import org.bukkit.event.entity.EntityExhaustionEvent;
-import org.bukkit.event.player.PlayerItemHeldEvent;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.util.Vector;
 import org.bukkit.event.EventHandler;
@@ -20,20 +19,31 @@ import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.entity.PlayerDeathEvent;
-import org.bukkit.event.inventory.ClickType;
-import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.player.PlayerItemConsumeEvent;
-import org.bukkit.event.player.PlayerSwapHandItemsEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 
+import org.bukkit.configuration.file.YamlConfiguration;
+import org.bukkit.event.inventory.InventoryOpenEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.inventory.Inventory;
+import org.bukkit.inventory.meta.EnchantmentStorageMeta;
+import org.bukkit.inventory.meta.ItemMeta;
+import org.bukkit.persistence.PersistentDataType;
+
+import java.io.File;
+import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
 public final class CombatPlugin extends JavaPlugin implements Listener {
 
     private final Map<UUID, Long> combat = new HashMap<>();
-    private final Map<UUID, Long> swap = new HashMap<>();
+    private final Map<UUID, Long> mace = new HashMap<>();
+    private final List<String> maceIds = new ArrayList<>();
+    private static final int MAX_MACES = 3;
     private final Map<UUID, Long> lunge = new HashMap<>();
     private final Map<UUID, Long> apple = new HashMap<>();
 
@@ -41,6 +51,9 @@ public final class CombatPlugin extends JavaPlugin implements Listener {
     public void onEnable() {
         saveDefaultConfig();
         addEasyGapple();
+        maceIds.addAll(YamlConfiguration.loadConfiguration(
+                new File(getDataFolder(), "maces.yml")).getStringList("maces"));
+        Bukkit.getScheduler().runTaskTimer(this, () -> Bukkit.getOnlinePlayers().forEach(this::checkItems), 20L, 10L);
         getServer().getPluginManager().registerEvents(this, this);
         Bukkit.getScheduler().runTaskTimer(this, this::updateBars, 0L, 5L);
     }
@@ -121,24 +134,6 @@ public final class CombatPlugin extends JavaPlugin implements Listener {
         return false;
     }
 
-    // Свап клавишей F
-    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
-    public void onSwap(PlayerSwapHandItemsEvent event) {
-        if (onCooldown(event.getPlayer(), swap, "swap-cooldown-seconds", "Свап")) {
-            event.setCancelled(true);
-        }
-    }
-
-    // Свап клавишей F внутри инвентаря
-    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
-    public void onInventorySwap(InventoryClickEvent event) {
-        if (event.getClick() != ClickType.SWAP_OFFHAND) return;
-        if (event.getWhoClicked() instanceof Player player
-                && onCooldown(player, swap, "swap-cooldown-seconds", "Свап")) {
-            event.setCancelled(true);
-        }
-    }
-
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onEat(PlayerItemConsumeEvent event) {
         if (event.getItem().getType() != Material.ENCHANTED_GOLDEN_APPLE) return;
@@ -173,18 +168,94 @@ public final class CombatPlugin extends JavaPlugin implements Listener {
         }
     }
 
-    // Пока идёт кд рывка, на копьё свапнуться нельзя
-    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
-    public void onHeld(PlayerItemHeldEvent event) {
+    // Выход во время боя = смерть, вещи выпадают
+    @EventHandler
+    public void onQuit(PlayerQuitEvent event) {
+        if (event.getReason() == PlayerQuitEvent.QuitReason.KICKED) return; // кик и рестарт не считаются
         Player player = event.getPlayer();
-        if (!cooldownsActive(player)) return;
-        if (!isLungeSpear(player.getInventory().getItem(event.getNewSlot()))) return;
+        Long end = combat.get(player.getUniqueId());
+        if (end != null && secondsLeft(end) > 0 && !player.isDead()) {
+            player.setHealth(0);
+            Bukkit.broadcast(Component.text(player.getName() + " вышел во время боя и умер", NamedTextColor.RED));
+        }
+    }
 
-        Long end = lunge.get(player.getUniqueId());
+    // Булава: после удара по игроку кд 60 секунд
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onMaceHit(EntityDamageByEntityEvent event) {
+        if (!(event.getEntity() instanceof Player)) return;
+        if (!(event.getDamager() instanceof Player attacker)) return;
+        if (attacker.getInventory().getItemInMainHand().getType() != Material.MACE) return;
+        Long end = mace.get(attacker.getUniqueId());
         if (end != null && secondsLeft(end) > 0) {
             event.setCancelled(true);
+            attacker.sendMessage(Component.text(
+                    "Булава: подожди " + secondsLeft(end) + " сек.", NamedTextColor.YELLOW));
+            return;
+        }
+        int seconds = getConfig().getInt("mace-cooldown-seconds", 60);
+        mace.put(attacker.getUniqueId(), System.currentTimeMillis() + seconds * 1000L);
+        attacker.setCooldown(Material.MACE, seconds * 20);
+    }
+
+    @EventHandler
+    public void onOpen(InventoryOpenEvent event) {
+        if (event.getPlayer() instanceof Player player) checkItems(player);
+    }
+
+    // Лимит булав и запрет "Порыва ветра"
+    private void checkItems(Player player) {
+        checkInventory(player, player.getInventory());
+        checkInventory(player, player.getEnderChest());
+        ItemStack cursor = player.getItemOnCursor();
+        if (!cursor.getType().isAir()) player.setItemOnCursor(checkItem(player, cursor));
+    }
+
+    private void checkInventory(Player player, Inventory inventory) {
+        for (int i = 0; i < inventory.getSize(); i++) {
+            ItemStack item = inventory.getItem(i);
+            if (item == null || item.getType().isAir()) continue;
+            ItemStack result = checkItem(player, item);
+            if (!item.equals(result)) inventory.setItem(i, result);
+        }
+    }
+
+    /** возвращает исправленный предмет или null, если его надо удалить */
+    private ItemStack checkItem(Player player, ItemStack original) {
+        ItemStack item = original.clone();
+        item.removeEnchantment(Enchantment.WIND_BURST);
+        if (item.getItemMeta() instanceof EnchantmentStorageMeta book
+                && book.hasStoredEnchant(Enchantment.WIND_BURST)) {
+            book.removeStoredEnchant(Enchantment.WIND_BURST);
+            item.setItemMeta(book);
+        }
+        if (item.getType() != Material.MACE) return item;
+
+        NamespacedKey key = new NamespacedKey(this, "mace_id");
+        ItemMeta meta = item.getItemMeta();
+        String id = meta.getPersistentDataContainer().get(key, PersistentDataType.STRING);
+        if (id != null && maceIds.contains(id)) return item;
+
+        if (maceIds.size() >= MAX_MACES) {
             player.sendMessage(Component.text(
-                    "Копьё: подожди " + secondsLeft(end) + " сек.", NamedTextColor.YELLOW));
+                    "На сервере уже " + MAX_MACES + " булавы, новая исчезла", NamedTextColor.RED));
+            return null;
+        }
+        if (id == null) id = UUID.randomUUID().toString();
+        meta.getPersistentDataContainer().set(key, PersistentDataType.STRING, id);
+        item.setItemMeta(meta);
+        maceIds.add(id);
+        saveMaces();
+        return item;
+    }
+
+    private void saveMaces() {
+        YamlConfiguration data = new YamlConfiguration();
+        data.set("maces", maceIds);
+        try {
+            data.save(new File(getDataFolder(), "maces.yml"));
+        } catch (IOException e) {
+            getLogger().warning("Не удалось сохранить maces.yml: " + e.getMessage());
         }
     }
 
@@ -193,7 +264,8 @@ public final class CombatPlugin extends JavaPlugin implements Listener {
         Player player = event.getEntity();
         UUID id = player.getUniqueId();
         combat.remove(id);
-        swap.remove(id);
+        mace.remove(id);
+        player.setCooldown(Material.MACE, 0);
         apple.remove(id);
         lunge.remove(id);
         player.setCooldown(Material.ENCHANTED_GOLDEN_APPLE, 0);
